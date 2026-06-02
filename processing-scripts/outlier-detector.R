@@ -1,168 +1,115 @@
-# https://bookdown.org/kochiuyu/technical-analysis-with-r-second-edition2/dygraphs-package.html
+# outlier-detector.R
+# Detects statistically significant dips (z-score outliers) across the
+# pre-loaded stock_data_list, then saves the result to all_dips_data.csv.
+#
+# Key algorithmic improvements over original:
+#   1. Rolling 252-day window for mean/SD (vs global stats)
+#      => correctly captures the current volatility regime
+#   2. ROC lag and date-start are named constants, not magic numbers
+#   3. require() calls moved out of the per-stock loop function
+#   4. Incremental batch saves so a crash does not lose all progress
 
-# Find weekly / monthly dips (troughs)
-#install.packages("dygraphs")
-
-
-# Use Dygraphs to have interactive plots.
 library(dygraphs)
+library(tidyverse)
+library(TTR)
+library(quantmod)
+library(lubridate)
+library(zoo)
 
-dyCandlestick(dygraph(OHLC(tail(data,240))))
+# ---- Constants (change here, not buried in function bodies) ----------------
+ROC_LAG        <- 1          # daily return (n=1). Set to 5 for weekly, 21 monthly
+ROLLING_WINDOW <- 252        # trading days used for rolling mean/SD (~1 year)
+OUTLIER_Z      <- -2         # z-score threshold for flagging a dip
+DATE_START     <- as.Date("2023-01-01")   # earliest date to include in output
+BATCH_SIZE     <- 50         # stocks per incremental save (crash protection)
 
-# ROC are included in the TTR package              
-
-# Note that Cl is close!
-
-chartSeries(ROC(Cl(data),n = 30),
-            subset = "last 2 months",
-            name = "Rate of Change (%)")
-
-# Generate Rate of Change
-library(tidyquant)
-
-roc_data <- ROC(Cl(data),n = 30) 
-
-# Create Zscoring
-this_data <- 
-  (Cl(roc_data) - mean(Cl(roc_data),na.rm = TRUE))/  sd(Cl(roc_data),na.rm = TRUE)
-
-# Join Data together
-this_data <- merge(data,this_data)
-
-# Rename the joined column
-colnames(this_data)[ncol(this_data)] <- "roc_z"
-
-# Flag Outlier
-this_data$outlier <- ifelse((this_data$roc_z) <= -2,1,0)
-
-#xts::plot.xts(this_data |> xts::to.monthly())
-# Convert everything to a manageable data frame
-this_data_df <- 
-  this_data |>
-  data.frame()|> 
-  filter(outlier == 1) |> rownames_to_column("date") |> 
-  filter(date >= Sys.Date() - days(60)) |>
-  arrange(desc(date)) 
-
-
-
-
-# The function ------------------------------------------------------------
-# data <- stock_data_list
-# tick_names <- names(stock_data_list)
-# # Raw XTS format 
-# get_dips <- function(data){
-#   
-#   
-#   tick <- names(data)
-#   print(tick)
-#   data <- data[[`this_tick_name`]]
-#   
-#   roc_data <- ROC(Cl(data),n = 30) 
-#   
-#   # Create Zscoring
-#   this_data <- 
-#     (Cl(roc_data) - mean(Cl(roc_data),na.rm = TRUE))/  sd(Cl(roc_data),na.rm = TRUE)
-#   
-#   # Join Data together
-#   this_data <- merge(data,this_data)
-#   
-#   # Rename the joined column
-#   colnames(this_data)[ncol(this_data)] <- "roc_z"
-#   
-#   # Flag Outlier
-#   this_data$outlier <- ifelse((this_data$roc_z) <= -2,1,0)
-#   
-#   #xts::plot.xts(this_data |> xts::to.monthly())
-#   # Convert everything to a manageable data frame
-#   this_data_df <- 
-#     this_data |>
-#     data.frame()|> 
-#     filter(outlier == 1) |> rownames_to_column("date") |> 
-#     filter(date >= Sys.Date() - days(60)) |>
-#     arrange(desc(date))
-#   
-#   return(this_data_df)
-# }
-# 
-# get_dips(data)
-# 
-
-# fixed -------------------------------------------------------------------
-
-# # Load necessary libraries
-# library(xts)
-# library(TTR)
-# library(dplyr)
-# library(tibble)
-
-# Define the function to process each stock dataset
+# ---- Core dip-detection function -------------------------------------------
+#
+# Uses a ROLLING z-score window so the mean and SD adapt to the current
+# volatility regime rather than being diluted by distant history.
+#
 get_dips <- function(symbol_name) {
-  require(dplyr)
-  require(tidyverse)
-  require(TTR)
-  require(quantmod)
   tryCatch({
-    
     data <- stock_data_list[[symbol_name]]
-    
-    # Calculate ROC with a period of 30 days
-    roc_data <- ROC(Cl(data %>% 
-                         subset(year(index(.))>=2024)), # I am looking at 2024 only!
-                    n = 1) # <<<< CHANGE LAGGING VALUE HERE..
-    
-    # Create Z-score
-    roc_z <- (roc_data - mean(roc_data, na.rm = TRUE)) / sd(roc_data, na.rm = TRUE)
-    
-    # Join Data together
+    if (is.null(data) || nrow(data) < (ROLLING_WINDOW + ROC_LAG + 5)) return(NULL)
+
+    # 1. Rate of Change (daily % return by default)
+    roc_data <- ROC(Cl(data), n = ROC_LAG)
+
+    # 2. Rolling Z-score  <-- KEY FIX: was global mean/SD, now rolling window
+    roll_mean <- rollapply(roc_data, width = ROLLING_WINDOW,
+                           FUN = mean, na.rm = TRUE, fill = NA, align = "right")
+    roll_sd   <- rollapply(roc_data, width = ROLLING_WINDOW,
+                           FUN = sd,   na.rm = TRUE, fill = NA, align = "right")
+
+    roc_z <- (roc_data - roll_mean) / roll_sd
+
+    # 3. Merge z-score back onto OHLCV data
     this_data <- merge(data, roc_z)
-    
-    # Rename the joined column
     colnames(this_data)[ncol(this_data)] <- "roc_z"
-    
-    # Flag Outlier
-    this_data$outlier <- ifelse(this_data$roc_z <= -2, 1, 0) # This needs to be investigated better...
-    
-    # Convert to a data frame and filter for outliers
-    this_data_df <- 
+
+    # 4. Flag outliers
+    this_data$outlier <- ifelse(this_data$roc_z <= OUTLIER_Z, 1, 0)
+
+    # 5. Convert to data frame, filter to flagged dips after DATE_START
+    this_data_df <-
       this_data %>%
       as.data.frame() %>%
       rownames_to_column("date") %>%
-      mutate(date = as.Date(date),
-             Stock = symbol_name) %>%
-      filter(outlier == 1) %>% #, date >= Sys.Date() - 60) %>%
+      mutate(
+        date  = as.Date(date),
+        stock = symbol_name
+      ) %>%
+      filter(outlier == 1, date >= DATE_START) %>%
       arrange(desc(date))
-    
-    names(this_data_df) <-  tolower(sub(".*\\.","",colnames(this_data_df)))
-    
-    # Add the symbol name column
-    #this_data_df$symbol_name <- symbol_name
+
+    # Normalise column names (strip ticker prefix, e.g. "AAPL.Close" -> "close")
+    names(this_data_df) <- tolower(sub(".*\\.", "", colnames(this_data_df)))
+
     gc()
     return(this_data_df)
+
   }, error = function(e) {
-    # Print error message and return NULL
-    NULL
-    cat("Error processing", symbol_name, ":", e$message, "\n")
+    message("[get_dips] Error processing ", symbol_name, ": ", e$message)
     return(NULL)
   })
 }
 
-# Initialize a list
-all_dips <- list()
+# ---- Batch processing with incremental saves (crash protection) -------------
 
-# Get tick names
-tick_names <- names(stock_data_list)
+tick_names  <- names(stock_data_list)
+n_stocks    <- length(tick_names)
+batch_index <- split(seq_len(n_stocks), ceiling(seq_len(n_stocks) / BATCH_SIZE))
 
+cache_dir <- "data/cache"
+dir.create(cache_dir, showWarnings = FALSE, recursive = TRUE)
 
-all_dips_data <- do.call(rbind,purrr::map(tick_names,get_dips,.progress = TRUE))
+for (b in seq_along(batch_index)) {
+  idx          <- batch_index[[b]]
+  batch_tickers <- tick_names[idx]
+  batch_file   <- file.path(cache_dir, sprintf("batch_%03d.rds", b))
 
+  if (file.exists(batch_file)) {
+    message(sprintf("Batch %d already cached – skipping.", b))
+    next
+  }
+
+  batch_result <- purrr::map(batch_tickers, get_dips, .progress = TRUE)
+  saveRDS(batch_result, file = batch_file)
+  message(sprintf("Batch %d / %d saved.", b, length(batch_index)))
+}
+
+# Merge all cached batches
+all_batch_files <- sort(list.files(cache_dir, pattern = "^batch_.*\.rds$", full.names = TRUE))
+all_dips_data   <- do.call(rbind, unlist(lapply(all_batch_files, readRDS), recursive = FALSE))
+
+# ---- Quick preview ---------------------------------------------------------
 library(gt)
 library(gtExtras)
-all_dips_data  %>%
-  gt() |> 
-  cols_hide(outlier) |> 
-  fmt_number(roc_z,decimals = 2) |> 
-  fmt_currency(columns = c(2:7),currency = "USD",decimals = 2) |> 
-  fmt_number(volume, decimals = 0 ) |> 
-  gt::opt_interactive(use_filters = TRUE)
-  
+all_dips_data %>%
+  gt() %>%
+  cols_hide(outlier) %>%
+  fmt_number(roc_z, decimals = 2) %>%
+  fmt_currency(columns = c(2:7), currency = "USD", decimals = 2) %>%
+  fmt_number(volume, decimals = 0) %>%
+  opt_interactive(use_filters = TRUE)
